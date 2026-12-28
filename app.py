@@ -61,6 +61,8 @@ MIN_CHUNK_CHARS = 500
 MAX_CHUNK_CHARS = 4000
 DEFAULT_TIMEOUT_SECONDS = 300.0
 MAX_WORKERS = 4
+DEFAULT_MAX_BOT_TURNS = 10
+MAX_ALLOWED_BOT_TURNS = 100
 
 _AGENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _DIRECTIVE_RE = re.compile(r"^\s*agent:([A-Za-z0-9_-]+)(?:[ \t]+|\r?\n|$)")
@@ -68,6 +70,10 @@ _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _SLACK_LINK_RE = re.compile(r"<((?:https?://|mailto:)[^>|]+)(?:\|([^>]*))?>")
 _SLACK_ENTITY_RE = re.compile(r"&(?:amp|lt|gt|quot|#39);")
+_ESCAPED_USER_MENTION_RE = re.compile(
+    r"&lt;@([A-Za-z0-9]+)(?:\|[A-Za-z0-9_.\- ]{0,80})?&gt;"
+)
+_USER_ID_TOKEN_RE = re.compile(r"^<@([A-Za-z0-9]+)(?:\|[^>]+)?>$")
 
 # Slack message subtypes that still carry a user's prompt. Other subtypes
 # (message_changed, message_deleted, channel_join, ...) are ignored.
@@ -282,6 +288,8 @@ class Settings:
     state_db_path: Path
     max_workers: int = MAX_WORKERS
     chunk_chars: int = DEFAULT_CHUNK_CHARS
+    allowed_bot_user_ids: frozenset[str] = frozenset()
+    max_bot_turns: int = DEFAULT_MAX_BOT_TURNS
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -289,6 +297,7 @@ class Settings:
         bot_token = (values.get("SLACK_BOT_TOKEN") or "").strip()
         app_token = (values.get("SLACK_APP_TOKEN") or "").strip()
         allowed_raw = values.get("ALLOWED_SLACK_USER_IDS") or ""
+        allowed_bots_raw = values.get("ALLOWED_BOT_USER_IDS") or ""
 
         problems: list[str] = []
         if not bot_token:
@@ -305,6 +314,8 @@ class Settings:
             problems.append(
                 "ALLOWED_SLACK_USER_IDS must contain at least one comma-separated Slack user ID"
             )
+
+        allowed_bots = _parse_allowed_user_ids(allowed_bots_raw)
 
         try:
             max_workers = int(values.get("MAX_WORKERS") or MAX_WORKERS)
@@ -324,6 +335,21 @@ class Settings:
             )
             chunk_chars = DEFAULT_CHUNK_CHARS
 
+        max_bot_turns_raw = values.get("MAX_BOT_TURNS")
+        try:
+            max_bot_turns = (
+                DEFAULT_MAX_BOT_TURNS
+                if max_bot_turns_raw is None or not str(max_bot_turns_raw).strip()
+                else int(str(max_bot_turns_raw).strip())
+            )
+            if not 0 <= max_bot_turns <= MAX_ALLOWED_BOT_TURNS:
+                raise ValueError
+        except ValueError:
+            problems.append(
+                f"MAX_BOT_TURNS must be an integer between 0 and {MAX_ALLOWED_BOT_TURNS}"
+            )
+            max_bot_turns = DEFAULT_MAX_BOT_TURNS
+
         if problems:
             raise ConfigError("; ".join(problems))
 
@@ -335,6 +361,8 @@ class Settings:
             state_db_path=Path(values.get("STATE_DB_PATH") or "data/bridge.sqlite3").expanduser(),
             max_workers=max_workers,
             chunk_chars=chunk_chars,
+            allowed_bot_user_ids=frozenset(allowed_bots),
+            max_bot_turns=max_bot_turns,
         )
 
 
@@ -364,6 +392,7 @@ class AgentConfig:
     options: Mapping[str, Any] = field(default_factory=dict)
     env: Mapping[str, str] = field(default_factory=dict)
     channels: tuple[str, ...] = ()
+    allowed_bots: tuple[str, ...] | None = None
     description: str = ""
 
     def option(self, key: str, default: Any = None) -> Any:
@@ -427,6 +456,7 @@ def load_bridge_config(path: Path, *, check_binaries: bool = True) -> BridgeConf
             "options",
             "env",
             "channels",
+            "allowed_bots",
             "description",
         }
         unknown = set(raw_agent) - allowed_keys
@@ -505,6 +535,26 @@ def load_bridge_config(path: Path, *, check_binaries: bool = True) -> BridgeConf
             channel_routes[channel_id] = name
             channels.append(channel_id)
 
+        allowed_bots: tuple[str, ...] | None = None
+        if "allowed_bots" in raw_agent:
+            allowed_bots_raw = raw_agent["allowed_bots"]
+            if not isinstance(allowed_bots_raw, list) or any(
+                not isinstance(item, str) or not item.strip()
+                for item in allowed_bots_raw
+            ):
+                raise ConfigError(
+                    f"{path}: agent '{name}' allowed_bots must be a list of Slack bot user IDs"
+                )
+            normalized_bots: list[str] = []
+            for raw_bot_id in allowed_bots_raw:
+                bot_item = raw_bot_id.strip()
+                mention = _USER_ID_TOKEN_RE.fullmatch(bot_item)
+                if mention:
+                    bot_item = mention.group(1)
+                if bot_item not in normalized_bots:
+                    normalized_bots.append(bot_item)
+            allowed_bots = tuple(normalized_bots)
+
         description_raw = raw_agent.get("description", "")
         if not isinstance(description_raw, str):
             raise ConfigError(f"{path}: agent '{name}' description must be a string")
@@ -518,6 +568,7 @@ def load_bridge_config(path: Path, *, check_binaries: bool = True) -> BridgeConf
             options=dict(options_raw),
             env=env,
             channels=tuple(channels),
+            allowed_bots=allowed_bots,
             description=description_raw.strip(),
         )
 
@@ -640,6 +691,15 @@ class StateStore:
                     PRIMARY KEY (team_id, channel_id, message_ts)
                 );
 
+                CREATE TABLE IF NOT EXISTS bot_turns (
+                    team_id     TEXT NOT NULL,
+                    channel_id  TEXT NOT NULL,
+                    thread_ts   TEXT NOT NULL,
+                    turn_count  INTEGER NOT NULL,
+                    updated_at  TEXT NOT NULL,
+                    PRIMARY KEY (team_id, channel_id, thread_ts)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_sessions_thread
                     ON sessions (team_id, channel_id, thread_ts);
                 """
@@ -657,6 +717,54 @@ class StateStore:
                 (team_id, channel_id, message_ts, _utc_now()),
             )
             return cur.rowcount == 1
+
+    def increment_bot_turns(
+        self, team_id: str, channel_id: str, thread_ts: str
+    ) -> int:
+        """Atomically increment and return consecutive bot turns for a thread."""
+        now = _utc_now()
+        with self._connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO bot_turns (team_id, channel_id, thread_ts, turn_count, updated_at)
+                VALUES (?, ?, ?, 1, ?)
+                ON CONFLICT (team_id, channel_id, thread_ts)
+                DO UPDATE SET turn_count = turn_count + 1,
+                              updated_at = excluded.updated_at
+                """,
+                (team_id, channel_id, thread_ts, now),
+            )
+            row = conn.execute(
+                """
+                SELECT turn_count FROM bot_turns
+                WHERE team_id = ? AND channel_id = ? AND thread_ts = ?
+                """,
+                (team_id, channel_id, thread_ts),
+            ).fetchone()
+            return int(row["turn_count"])
+
+    def get_bot_turns(self, team_id: str, channel_id: str, thread_ts: str) -> int:
+        """Return consecutive bot turns recorded for a thread."""
+        with self._connection() as conn:
+            row = conn.execute(
+                """
+                SELECT turn_count FROM bot_turns
+                WHERE team_id = ? AND channel_id = ? AND thread_ts = ?
+                """,
+                (team_id, channel_id, thread_ts),
+            ).fetchone()
+            return int(row["turn_count"]) if row else 0
+
+    def reset_bot_turns(self, team_id: str, channel_id: str, thread_ts: str) -> None:
+        """Reset consecutive bot turn count after a human posts in the thread."""
+        with self._connection() as conn:
+            conn.execute(
+                """
+                DELETE FROM bot_turns
+                WHERE team_id = ? AND channel_id = ? AND thread_ts = ?
+                """,
+                (team_id, channel_id, thread_ts),
+            )
 
     def get_thread_agent(self, team_id: str, channel_id: str, thread_ts: str) -> str | None:
         with self._connection() as conn:
@@ -868,14 +976,29 @@ def parse_agent_directive(
     return requested, rest, None
 
 
-def escape_slack_text(text: str) -> str:
+def escape_slack_text(
+    text: str, *, allow_mentions: Sequence[str] | frozenset[str] | set[str] = ()
+) -> str:
     """Escape agent output so Slack renders it literally instead of as markup.
 
     Slack interprets &, < and > (mentions, links, broadcasts) in message text;
     escaping them prevents output from pinging users or disguising links while
-    Slack still displays the original characters.
+    Slack still displays the original characters.  User IDs in allow_mentions
+    (used for explicitly allowed peer bots in channels) are restored as
+    canonical <@USER_ID> mentions.
     """
-    return html.escape(text, quote=False)
+    escaped = html.escape(text, quote=False)
+    if not allow_mentions:
+        return escaped
+    allowed = set(allow_mentions)
+
+    def _restore(match: re.Match[str]) -> str:
+        user_id = match.group(1)
+        if user_id in allowed:
+            return f"<@{user_id}>"
+        return match.group(0)
+
+    return _ESCAPED_USER_MENTION_RE.sub(_restore, escaped)
 
 
 def _fence_close(marker: str) -> str:
@@ -1062,7 +1185,8 @@ def _child_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith("SLACK_") and key != "ALLOWED_SLACK_USER_IDS"
+        if not key.startswith("SLACK_")
+        and key not in {"ALLOWED_SLACK_USER_IDS", "ALLOWED_BOT_USER_IDS"}
     }
     if extra:
         env.update({str(k): str(v) for k, v in extra.items()})
@@ -1794,6 +1918,9 @@ class IncomingMessage:
     thread_ts: str
     user_id: str
     is_dm: bool
+    is_channel: bool = True
+    from_bot: bool = False
+    bot_turn: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1840,6 +1967,17 @@ class BridgeService:
         for agent in config.agents.values():
             if agent.harness not in self.harnesses:
                 raise ConfigError(f"No adapter registered for harness '{agent.harness}'")
+            if agent.allowed_bots is not None:
+                unlisted = sorted(
+                    set(agent.allowed_bots) - set(settings.allowed_bot_user_ids)
+                )
+                if unlisted:
+                    LOG.warning(
+                        "Agent '%s' lists allowed_bots not present in ALLOWED_BOT_USER_IDS "
+                        "(they will be ignored): %s",
+                        agent.name,
+                        ", ".join(unlisted),
+                    )
         self._executor = ThreadPoolExecutor(
             max_workers=settings.max_workers, thread_name_prefix="agent-worker"
         )
@@ -1856,6 +1994,15 @@ class BridgeService:
         self._active_thread_keys: set[tuple[str, str, str]] = set()
         self._shutdown_event = threading.Event()
         self._closed = False
+
+    def _effective_allowed_bots(self, agent_name: str) -> frozenset[str]:
+        """Peer bot user IDs allowed to interact with (and be mentioned by) an agent."""
+        if self.settings.max_bot_turns <= 0 or not self.settings.allowed_bot_user_ids:
+            return frozenset()
+        agent = self.config.agents[agent_name]
+        if agent.allowed_bots is None:
+            return self.settings.allowed_bot_user_ids
+        return self.settings.allowed_bot_user_ids & frozenset(agent.allowed_bots)
 
     # -- Slack event entry point -------------------------------------------
 
@@ -1878,17 +2025,44 @@ class BridgeService:
             if not channel_id or not message_ts or not user_id:
                 return None
             subtype = str(event.get("subtype") or "")
-            if (
-                event.get("bot_id")
-                or (subtype and subtype not in _HANDLED_MESSAGE_SUBTYPES)
-                or user_id == self.bot_user_id
-            ):
+            if user_id == self.bot_user_id:
                 return None
             if is_dm and not (
                 event.get("channel_type") == "im" or channel_id.startswith("D")
             ):
                 return None
-            if user_id not in self.settings.allowed_user_ids:
+            is_channel = (
+                not is_dm
+                and event.get("channel_type") not in {"im", "mpim"}
+                and not channel_id.startswith("D")
+            )
+            is_bot_event = bool(event.get("bot_id")) or subtype == "bot_message"
+            if subtype and subtype not in _HANDLED_MESSAGE_SUBTYPES:
+                if not (is_bot_event and subtype == "bot_message"):
+                    return None
+
+            if is_bot_event:
+                if not is_channel:
+                    LOG.warning(
+                        "Ignoring bot message from %s in non-channel %s",
+                        user_id,
+                        channel_id,
+                    )
+                    return None
+                if self.settings.max_bot_turns <= 0:
+                    LOG.debug(
+                        "Ignoring bot message from %s because MAX_BOT_TURNS=0",
+                        user_id,
+                    )
+                    return None
+                if user_id not in self.settings.allowed_bot_user_ids:
+                    LOG.warning(
+                        "Ignoring message from unauthorized Slack bot %s in channel %s",
+                        user_id,
+                        channel_id,
+                    )
+                    return None
+            elif user_id not in self.settings.allowed_user_ids:
                 LOG.warning(
                     "Ignoring message from unauthorized Slack user %s in channel %s",
                     user_id,
@@ -1914,27 +2088,54 @@ class BridgeService:
                 prompt, self.config.agents
             )
             if directive_error:
-                self._safe_post(channel_id, thread_ts, f":warning: {directive_error}")
+                if is_bot_event:
+                    LOG.warning(
+                        "Ignoring bot %s invalid directive in %s/%s: %s",
+                        user_id,
+                        channel_id,
+                        thread_ts,
+                        directive_error,
+                    )
+                else:
+                    self._safe_post(channel_id, thread_ts, f":warning: {directive_error}")
                 return None
 
             existing_agent = self.store.get_thread_agent(team_id, channel_id, thread_ts)
             if requested_agent is not None:
-                chosen_agent = self.store.bind_thread(
-                    team_id, channel_id, thread_ts, requested_agent, overwrite=True
-                )
+                candidate_agent = requested_agent
+                should_overwrite = True
             elif existing_agent in self.config.agents:
-                chosen_agent = existing_agent
+                candidate_agent = existing_agent
+                should_overwrite = False
             else:
-                routed = self.config.agent_for_channel(channel_id)
-                chosen_agent = self.store.bind_thread(
+                candidate_agent = self.config.agent_for_channel(channel_id)
+                should_overwrite = existing_agent is not None
+
+            if is_bot_event and user_id not in self._effective_allowed_bots(candidate_agent):
+                LOG.warning(
+                    "Ignoring message from bot %s for agent %s in channel %s",
+                    user_id,
+                    candidate_agent,
+                    channel_id,
+                )
+                return None
+
+            if not prompt.strip():
+                if is_bot_event:
+                    LOG.debug(
+                        "Ignoring empty bot mention from %s in %s/%s",
+                        user_id,
+                        channel_id,
+                        thread_ts,
+                    )
+                    return None
+                self.store.bind_thread(
                     team_id,
                     channel_id,
                     thread_ts,
-                    routed,
-                    overwrite=existing_agent is not None,
+                    candidate_agent,
+                    overwrite=should_overwrite,
                 )
-
-            if not prompt.strip():
                 if has_files:
                     self._safe_post(
                         channel_id,
@@ -1946,12 +2147,63 @@ class BridgeService:
                     self._safe_post(
                         channel_id,
                         thread_ts,
-                        format_help_text(self.config, chosen_agent),
+                        format_help_text(self.config, candidate_agent),
                     )
+                return None
+
+            chosen_agent = self.store.bind_thread(
+                team_id,
+                channel_id,
+                thread_ts,
+                candidate_agent,
+                overwrite=should_overwrite,
+            )
+            if is_bot_event and user_id not in self._effective_allowed_bots(chosen_agent):
+                LOG.warning(
+                    "Ignoring message from bot %s for bound agent %s in channel %s",
+                    user_id,
+                    chosen_agent,
+                    channel_id,
+                )
                 return None
 
             if has_files:
                 prompt = prompt.rstrip() + _ATTACHMENT_NOTE
+
+            bot_turn: int | None = None
+            if is_bot_event:
+                bot_turn = self.store.increment_bot_turns(
+                    team_id, channel_id, thread_ts
+                )
+                if bot_turn > self.settings.max_bot_turns:
+                    LOG.info(
+                        "Bot turn limit reached (%d) for bot=%s channel=%s thread=%s",
+                        self.settings.max_bot_turns,
+                        user_id,
+                        channel_id,
+                        thread_ts,
+                    )
+                    if bot_turn == self.settings.max_bot_turns + 1:
+                        # Post once without any peer mention so the loop stops cleanly.
+                        self._safe_post(
+                            channel_id,
+                            thread_ts,
+                            escape_slack_text(
+                                f":stop_sign: Bot-to-bot turn limit reached "
+                                f"({self.settings.max_bot_turns}) for this thread. "
+                                "Reply as a human to continue."
+                            ),
+                        )
+                    return None
+                prompt = (
+                    f"[Bridge note: this message is from peer bot <@{user_id}> in a "
+                    f"Slack channel (bot turn {bot_turn}/{self.settings.max_bot_turns}). "
+                    f"To reply to that bot, include <@{user_id}> in your response. "
+                    "Omit the mention when the conversation is done.]\n\n"
+                    + prompt
+                )
+            else:
+                self.store.reset_bot_turns(team_id, channel_id, thread_ts)
 
             incoming = IncomingMessage(
                 team_id=team_id,
@@ -1960,15 +2212,21 @@ class BridgeService:
                 thread_ts=thread_ts,
                 user_id=user_id,
                 is_dm=is_dm,
+                is_channel=is_channel,
+                from_bot=is_bot_event,
+                bot_turn=bot_turn,
             )
             task = AgentTask(message=incoming, agent_name=chosen_agent, prompt=prompt)
             LOG.info(
-                "Queued %s agent=%s channel=%s thread=%s message=%s",
-                "DM" if is_dm else "mention",
+                "Queued %s agent=%s channel=%s thread=%s message=%s%s",
+                "bot-mention" if is_bot_event else ("DM" if is_dm else "mention"),
                 chosen_agent,
                 channel_id,
                 thread_ts,
                 message_ts,
+                f" bot_turn={bot_turn}/{self.settings.max_bot_turns}"
+                if bot_turn is not None
+                else "",
             )
             return self._enqueue_task(task)
         except Exception:  # never let a listener exception break Socket Mode
@@ -2125,7 +2383,14 @@ class BridgeService:
                 reply.session_id,
                 agent.workspace,
             )
-            output = escape_slack_text(reply.text or "").strip()
+            allow_mentions = (
+                self._effective_allowed_bots(task.agent_name)
+                if incoming.is_channel
+                else frozenset()
+            )
+            output = escape_slack_text(
+                reply.text or "", allow_mentions=allow_mentions
+            ).strip()
             if not output:
                 output = "_(The agent returned no text.)_"
             chunks = chunk_message(output, self.settings.chunk_chars)
@@ -2453,10 +2718,13 @@ def main() -> int:
     try:
         handler.connect()
         LOG.info(
-            "Slack Agent Bridge is running (bot_user_id=%s, default_agent=%s). "
+            "Slack Agent Bridge is running (bot_user_id=%s, default_agent=%s, "
+            "allowed_bots=%d, max_bot_turns=%d). "
             "Press Ctrl-C or send SIGTERM/SIGHUP to stop.",
             bot_user_id,
             config.default_agent,
+            len(settings.allowed_bot_user_ids),
+            settings.max_bot_turns,
         )
         while not stop_event.wait(timeout=0.5):
             pass

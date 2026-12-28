@@ -92,7 +92,14 @@ def make_settings(tmp: Path, **overrides) -> app.Settings:
     return app.Settings(**values)
 
 
-def make_agent(tmp: Path, name: str, harness: str, **options) -> app.AgentConfig:
+def make_agent(
+    tmp: Path,
+    name: str,
+    harness: str,
+    *,
+    allowed_bots: tuple[str, ...] | None = None,
+    **options,
+) -> app.AgentConfig:
     workspace = tmp / f"ws-{name}"
     workspace.mkdir(exist_ok=True)
     return app.AgentConfig(
@@ -102,6 +109,7 @@ def make_agent(tmp: Path, name: str, harness: str, **options) -> app.AgentConfig
         binary=sys.executable,
         timeout_seconds=30,
         options=options,
+        allowed_bots=allowed_bots,
     )
 
 
@@ -191,7 +199,33 @@ class SettingsTests(unittest.TestCase):
             }
         )
         self.assertEqual(settings.allowed_user_ids, frozenset({"U1", "U2", "U3", "U4"}))
+        self.assertEqual(settings.allowed_bot_user_ids, frozenset())
+        self.assertEqual(settings.max_bot_turns, 10)
         self.assertEqual(settings.chunk_chars, 3000)
+
+        bot_settings = app.Settings.from_env(
+            {
+                "SLACK_BOT_TOKEN": "xoxb-abc",
+                "SLACK_APP_TOKEN": "xapp-xyz",
+                "ALLOWED_SLACK_USER_IDS": "U1",
+                "ALLOWED_BOT_USER_IDS": "U0BOT1, <@U0BOT2|hermes>",
+                "MAX_BOT_TURNS": "5",
+            }
+        )
+        self.assertEqual(
+            bot_settings.allowed_bot_user_ids, frozenset({"U0BOT1", "U0BOT2"})
+        )
+        self.assertEqual(bot_settings.max_bot_turns, 5)
+
+        disabled = app.Settings.from_env(
+            {
+                "SLACK_BOT_TOKEN": "xoxb-abc",
+                "SLACK_APP_TOKEN": "xapp-xyz",
+                "ALLOWED_SLACK_USER_IDS": "U1",
+                "MAX_BOT_TURNS": "0",
+            }
+        )
+        self.assertEqual(disabled.max_bot_turns, 0)
 
     def test_from_env_fail_closed_and_required_tokens(self):
         with self.assertRaises(app.ConfigError) as ctx:
@@ -210,6 +244,7 @@ class SettingsTests(unittest.TestCase):
                     "ALLOWED_SLACK_USER_IDS": "U1",
                     "MAX_WORKERS": "0",
                     "MESSAGE_CHUNK_CHARS": "9999",
+                    "MAX_BOT_TURNS": "101",
                 }
             )
         message = str(ctx.exception)
@@ -217,6 +252,17 @@ class SettingsTests(unittest.TestCase):
         self.assertIn("xapp-", message)
         self.assertIn("MAX_WORKERS", message)
         self.assertIn("MESSAGE_CHUNK_CHARS", message)
+        self.assertIn("MAX_BOT_TURNS", message)
+
+        with self.assertRaisesRegex(app.ConfigError, "MAX_BOT_TURNS"):
+            app.Settings.from_env(
+                {
+                    "SLACK_BOT_TOKEN": "xoxb-abc",
+                    "SLACK_APP_TOKEN": "xapp-xyz",
+                    "ALLOWED_SLACK_USER_IDS": "U1",
+                    "MAX_BOT_TURNS": "-1",
+                }
+            )
 
 
 class ConfigFileTests(unittest.TestCase):
@@ -345,6 +391,40 @@ class ConfigFileTests(unittest.TestCase):
             with self.assertRaisesRegex(app.ConfigError, "not found on PATH"):
                 app.load_bridge_config(path)
 
+    def test_allowed_bots_validation_and_normalization(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            base = {"harness": "agy", "workspace": str(tmp), "binary": "python3"}
+            path = self._write(
+                tmp,
+                {
+                    "default_agent": "a",
+                    "agents": {
+                        "a": {**base},
+                        "b": {**base, "allowed_bots": []},
+                        "c": {**base, "allowed_bots": ["U0BOT1", "<@U0BOT2|hermes>", "U0BOT1"]},
+                    },
+                },
+            )
+            config = app.load_bridge_config(path)
+            self.assertIsNone(config.agents["a"].allowed_bots)
+            self.assertEqual(config.agents["b"].allowed_bots, ())
+            self.assertEqual(config.agents["c"].allowed_bots, ("U0BOT1", "U0BOT2"))
+
+            path = self._write(
+                tmp,
+                {"agents": {"a": {**base, "allowed_bots": "U0BOT1"}}},
+            )
+            with self.assertRaisesRegex(app.ConfigError, "allowed_bots must be a list"):
+                app.load_bridge_config(path)
+
+            path = self._write(
+                tmp,
+                {"agents": {"a": {**base, "allowed_bots": [""]}}},
+            )
+            with self.assertRaisesRegex(app.ConfigError, "allowed_bots must be a list"):
+                app.load_bridge_config(path)
+
 
 # ---------------------------------------------------------------------------
 # State store tests
@@ -394,6 +474,18 @@ class StateStoreTests(unittest.TestCase):
                     "T1", "C1", "1.1", "agy", harness="agy", workspace=Path("/other")
                 )
             )
+
+    def test_bot_turns_counter_and_reset(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            store = app.StateStore(Path(raw_tmp) / "state.sqlite3")
+            self.assertEqual(store.get_bot_turns("T1", "C1", "1.1"), 0)
+            self.assertEqual(store.increment_bot_turns("T1", "C1", "1.1"), 1)
+            self.assertEqual(store.increment_bot_turns("T1", "C1", "1.1"), 2)
+            self.assertEqual(store.get_bot_turns("T1", "C1", "1.1"), 2)
+            # Isolated per thread.
+            self.assertEqual(store.get_bot_turns("T1", "C1", "2.2"), 0)
+            store.reset_bot_turns("T1", "C1", "1.1")
+            self.assertEqual(store.get_bot_turns("T1", "C1", "1.1"), 0)
 
 
 # ---------------------------------------------------------------------------
@@ -477,6 +569,15 @@ class TextHelperTests(unittest.TestCase):
         self.assertIn("&lt;@U1&gt;", escaped)
         self.assertIn("a &lt; b &amp; c", escaped)
         self.assertEqual(app.html.unescape(escaped), text)
+
+    def test_escape_slack_text_restores_only_allowlisted_mentions(self):
+        text = "hi <@U0HERMES> and <@U0HERMES|hermes> not <@U0OTHER> <!channel> <https://evil.example|ok>"
+        escaped = app.escape_slack_text(text, allow_mentions={"U0HERMES"})
+        self.assertIn("<@U0HERMES> and <@U0HERMES>", escaped)
+        self.assertNotIn("<@U0HERMES|hermes>", escaped)
+        self.assertIn("&lt;@U0OTHER&gt;", escaped)
+        self.assertIn("&lt;!channel&gt;", escaped)
+        self.assertIn("&lt;https://evil.example|ok&gt;", escaped)
 
 
 class ChunkingTests(unittest.TestCase):
@@ -578,6 +679,7 @@ class CliHelperTests(unittest.TestCase):
                 "SLACK_BOT_TOKEN": "xoxb-secret",
                 "SLACK_APP_TOKEN": "xapp-secret",
                 "ALLOWED_SLACK_USER_IDS": "U1",
+                "ALLOWED_BOT_USER_IDS": "U_BOT1",
                 "KEEP_ME": "yes",
             },
         ):
@@ -585,6 +687,7 @@ class CliHelperTests(unittest.TestCase):
         self.assertNotIn("SLACK_BOT_TOKEN", env)
         self.assertNotIn("SLACK_APP_TOKEN", env)
         self.assertNotIn("ALLOWED_SLACK_USER_IDS", env)
+        self.assertNotIn("ALLOWED_BOT_USER_IDS", env)
         self.assertEqual(env["KEEP_ME"], "yes")
         self.assertEqual(env["EXTRA_VAR"], "1")
 
@@ -1576,6 +1679,244 @@ class BridgeTests(unittest.TestCase):
                 for m in client.messages
             )
         )
+
+    def test_bot_to_bot_channel_chat_and_selective_mentions(self):
+        harnesses = {
+            "agy": FakeHarness(
+                "agy",
+                response="Hey <@U0HERMES>, also <@U0OTHER> <!channel>",
+            )
+        }
+        agents = {"agy": make_agent(self.tmp, "agy", "agy")}
+        settings = make_settings(
+            self.tmp,
+            allowed_bot_user_ids=frozenset({"U0HERMES"}),
+            max_bot_turns=10,
+        )
+        bridge, client, _ = self._bridge(
+            harnesses=harnesses, agents=agents, settings=settings
+        )
+
+        # Standard bot app_mention in channel works and passes bridge context.
+        bridge.on_event(
+            mention_event("<@UBOT> hello from hermes", ts="30.1", user="U0HERMES", bot_id="B0HERMES")
+        ).result(timeout=5)
+        prompt = harnesses["agy"].calls[-1]["prompt"]
+        self.assertIn("peer bot <@U0HERMES>", prompt)
+        self.assertIn("bot turn 1/10", prompt)
+        self.assertTrue(prompt.endswith("hello from hermes"))
+        self.assertEqual(
+            client.messages[-1]["text"],
+            "Hey <@U0HERMES>, also &lt;@U0OTHER&gt; &lt;!channel&gt;",
+        )
+
+        # bot_message subtype also works in channels for allowlisted bots.
+        bridge.on_event(
+            mention_event(
+                "<@UBOT> follow up",
+                ts="30.2",
+                thread_ts="30.1",
+                user="U0HERMES",
+                bot_id="B0HERMES",
+                subtype="bot_message",
+            )
+        ).result(timeout=5)
+        self.assertIn("bot turn 2/10", harnesses["agy"].calls[-1]["prompt"])
+
+    def test_bot_messages_are_blocked_in_dms_and_group_dms(self):
+        harnesses = {"agy": FakeHarness("agy", response="ping <@U0HERMES>")}
+        agents = {"agy": make_agent(self.tmp, "agy", "agy")}
+        settings = make_settings(
+            self.tmp,
+            allowed_user_ids=frozenset({"U_ALLOWED", "U0HERMES"}),
+            allowed_bot_user_ids=frozenset({"U0HERMES"}),
+            max_bot_turns=10,
+        )
+        bridge, client, _ = self._bridge(
+            harnesses=harnesses, agents=agents, settings=settings
+        )
+
+        # Bot DM (even if user ID is accidentally also in ALLOWED_SLACK_USER_IDS).
+        self.assertIsNone(
+            bridge.on_event(
+                dm_event("hi", ts="31.1", user="U0HERMES", bot_id="B0HERMES"),
+                is_dm=True,
+            )
+        )
+        self.assertIsNone(
+            bridge.on_event(
+                mention_event(
+                    "<@UBOT> hi",
+                    ts="31.2",
+                    channel="D99",
+                    user="U0HERMES",
+                    bot_id="B0HERMES",
+                )
+            )
+        )
+        self.assertIsNone(
+            bridge.on_event(
+                mention_event(
+                    "<@UBOT> hi",
+                    ts="31.3",
+                    channel="G99",
+                    channel_type="mpim",
+                    user="U0HERMES",
+                    bot_id="B0HERMES",
+                )
+            )
+        )
+        # Self bot mention is always dropped.
+        self.assertIsNone(
+            bridge.on_event(
+                mention_event("<@UBOT> hi", ts="31.4", user="UBOT", bot_id="B0SELF")
+            )
+        )
+        self.assertEqual(harnesses["agy"].calls, [])
+
+        # Human DM is still allowed, and peer bot mentions stay escaped in DMs.
+        bridge.on_event(dm_event("hello", ts="31.5"), is_dm=True).result(timeout=5)
+        self.assertEqual(client.messages[-1]["text"], "ping &lt;@U0HERMES&gt;")
+
+    def test_bot_turn_limit_pauses_once_and_resets_on_human_message(self):
+        harnesses = {"agy": FakeHarness("agy", response="reply <@U0HERMES>")}
+        agents = {"agy": make_agent(self.tmp, "agy", "agy")}
+        settings = make_settings(
+            self.tmp,
+            allowed_bot_user_ids=frozenset({"U0HERMES"}),
+            max_bot_turns=2,
+        )
+        bridge, client, _ = self._bridge(
+            harnesses=harnesses, agents=agents, settings=settings
+        )
+
+        # Turns 1 and 2 succeed.
+        bridge.on_event(
+            mention_event("<@UBOT> one", ts="32.1", user="U0HERMES", bot_id="B0H")
+        ).result(timeout=5)
+        bridge.on_event(
+            mention_event("<@UBOT> two", ts="32.2", thread_ts="32.1", user="U0HERMES", bot_id="B0H")
+        ).result(timeout=5)
+        self.assertEqual(len(harnesses["agy"].calls), 2)
+
+        # Turn 3 hits the cap and posts one notice without mentioning the peer bot.
+        self.assertIsNone(
+            bridge.on_event(
+                mention_event("<@UBOT> three", ts="32.3", thread_ts="32.1", user="U0HERMES", bot_id="B0H")
+            )
+        )
+        self.assertEqual(len(harnesses["agy"].calls), 2)
+        self.assertIn("limit reached (2)", client.messages[-1]["text"])
+        self.assertNotIn("<@U0HERMES>", client.messages[-1]["text"])
+        count_after_notice = len(client.messages)
+
+        # Turn 4 is silently ignored (no extra notice spam).
+        self.assertIsNone(
+            bridge.on_event(
+                mention_event("<@UBOT> four", ts="32.4", thread_ts="32.1", user="U0HERMES", bot_id="B0H")
+            )
+        )
+        self.assertEqual(len(client.messages), count_after_notice)
+
+        # Human reply resets the counter; next bot turn runs as 1/2.
+        bridge.on_event(
+            mention_event("<@UBOT> continue", ts="32.5", thread_ts="32.1")
+        ).result(timeout=5)
+        bridge.on_event(
+            mention_event("<@UBOT> again", ts="32.6", thread_ts="32.1", user="U0HERMES", bot_id="B0H")
+        ).result(timeout=5)
+        self.assertIn("bot turn 1/2", harnesses["agy"].calls[-1]["prompt"])
+
+    def test_per_agent_allowed_bots_and_zero_max_turns(self):
+        harnesses = {
+            "agy": FakeHarness("agy", response="<@U0HERMES> <@U0OTHERBOT>"),
+            "claude": FakeHarness("claude", response="claude reply"),
+            "codex": FakeHarness("codex", response="codex reply"),
+        }
+        agents = {
+            "agy": make_agent(self.tmp, "agy", "agy", allowed_bots=("U0HERMES", "U0NOENV")),
+            "claude": make_agent(self.tmp, "claude", "claude", allowed_bots=()),
+            "codex": make_agent(self.tmp, "codex", "codex"),
+        }
+        settings = make_settings(
+            self.tmp,
+            allowed_bot_user_ids=frozenset({"U0HERMES", "U0OTHERBOT"}),
+            max_bot_turns=10,
+        )
+        bridge, client, _ = self._bridge(
+            harnesses=harnesses, agents=agents, default="agy", settings=settings
+        )
+
+        # agy allows U0HERMES (and only restores U0HERMES, not U0OTHERBOT).
+        bridge.on_event(
+            mention_event("<@UBOT> hi", ts="33.1", user="U0HERMES", bot_id="B0H")
+        ).result(timeout=5)
+        self.assertEqual(client.messages[-1]["text"], "<@U0HERMES> &lt;@U0OTHERBOT&gt;")
+
+        # agy blocks U0OTHERBOT even though it is in ALLOWED_BOT_USER_IDS.
+        self.assertIsNone(
+            bridge.on_event(
+                mention_event("<@UBOT> hi", ts="33.2", user="U0OTHERBOT", bot_id="B0O")
+            )
+        )
+        # Bot listed only in allowed_bots (not ALLOWED_BOT_USER_IDS) is rejected.
+        self.assertIsNone(
+            bridge.on_event(
+                mention_event("<@UBOT> hi", ts="33.3", user="U0NOENV", bot_id="B0N")
+            )
+        )
+        # Bot cannot switch thread to claude (allowed_bots=[]); binding stays agy.
+        self.assertIsNone(
+            bridge.on_event(
+                mention_event(
+                    "<@UBOT> agent:claude steal",
+                    ts="33.4",
+                    thread_ts="33.1",
+                    user="U0HERMES",
+                    bot_id="B0H",
+                )
+            )
+        )
+        self.assertEqual(bridge.store.get_thread_agent("T1", "C1", "33.1"), "agy")
+        self.assertEqual(harnesses["claude"].calls, [])
+
+        # Empty bot mention and unknown directive are silently ignored without burning turns.
+        self.assertIsNone(
+            bridge.on_event(
+                mention_event("<@UBOT>", ts="33.5", thread_ts="33.1", user="U0HERMES", bot_id="B0H")
+            )
+        )
+        self.assertIsNone(
+            bridge.on_event(
+                mention_event(
+                    "<@UBOT> agent:nope hi",
+                    ts="33.6",
+                    thread_ts="33.1",
+                    user="U0HERMES",
+                    bot_id="B0H",
+                )
+            )
+        )
+        self.assertEqual(bridge.store.get_bot_turns("T1", "C1", "33.1"), 1)
+
+        # codex inherits ALLOWED_BOT_USER_IDS, so U0OTHERBOT can chat with codex.
+        bridge.on_event(
+            mention_event("<@UBOT> agent:codex hi", ts="33.7", user="U0OTHERBOT", bot_id="B0O")
+        ).result(timeout=5)
+        self.assertEqual(len(harnesses["codex"].calls), 1)
+
+        # MAX_BOT_TURNS=0 disables bot-to-bot replies silently.
+        bridge.settings = make_settings(
+            self.tmp,
+            allowed_bot_user_ids=frozenset({"U0HERMES"}),
+            max_bot_turns=0,
+        )
+        self.assertIsNone(
+            bridge.on_event(
+                mention_event("<@UBOT> hi", ts="33.8", user="U0HERMES", bot_id="B0H")
+            )
+        )
+        self.assertEqual(len(harnesses["agy"].calls), 1)
 
 
 class HandlerRegistrationTests(unittest.TestCase):

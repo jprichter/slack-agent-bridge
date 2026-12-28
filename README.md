@@ -13,7 +13,9 @@ context.
 - **Never blocks the Slack listener.** Events are acknowledged immediately and
   agent CLIs run in a background thread pool, serialized per thread.
 - **Fail-closed allowlist.** Only Slack user IDs in `ALLOWED_SLACK_USER_IDS`
-  can use the bot.
+  can use the bot. Peer Slack bots are blocked by default and can be enabled
+  channel-only via `ALLOWED_BOT_USER_IDS`, per-agent `allowed_bots`, and a
+  per-thread `MAX_BOT_TURNS` loop guard.
 - **Chunked, fenced-code-safe replies.** Long answers are split at 3,000
   characters by default, closing and reopening code fences across chunks.
 
@@ -196,10 +198,49 @@ character consumed, Slack's HTML entities unescaped, and Slack auto-link
 wrappers unwrapped: `<https://x>` becomes `https://x`, `<url|label>` becomes
 `label (url)` when the label differs from the URL, and just the label when it is
 the same URL/domain (for example `<http://name|name>` becomes `name`).
-Indentation inside the prompt (pasted Python, YAML, diffs) is preserved. Messages from bots,
-edits/deletions and other non-prompt subtypes, duplicates, and unauthorized
-users are ignored. A prompt that literally starts with `agent:<word>` is always
-interpreted as a directive; reword it if you do not mean to select an agent.
+Indentation inside the prompt (pasted Python, YAML, diffs) is preserved. Messages from
+non-allowlisted bots, edits/deletions and other non-prompt subtypes, duplicates,
+and unauthorized users are ignored. A prompt that literally starts with
+`agent:<word>` is always interpreted as a directive; reword it if you do not mean
+to select an agent.
+
+### Bot-to-bot chats (channels only)
+
+By default, all bot messages are ignored. To let specific peer Slack bots (such
+as `@Hermes`) chat with `@Agent Bridge` in channels where you can monitor them:
+
+1. Set `ALLOWED_BOT_USER_IDS` in `.env` to the comma-separated Slack bot **user
+   IDs** (the `U...` / `W...` IDs used in `<@U...>` mentions, not `B...` bot
+   IDs).
+2. Optionally tune `MAX_BOT_TURNS` in `.env` (default `10`, range `0`–`100`;
+   `0` disables bot-to-bot chat). After that many consecutive bot-triggered
+   turns in a thread, the bridge posts a single pause notice (with no peer
+   mention) and ignores further bot messages until a human replies in the thread.
+3. Control who can chat with whom using optional `allowed_bots` per agent in
+   `agents.json`:
+   - Omitted: inherits `ALLOWED_BOT_USER_IDS`.
+   - `[]`: disables bot-to-bot chat for that agent.
+   - `["U099HERMES"]`: only those bots (intersected with `ALLOWED_BOT_USER_IDS`)
+     can invoke that agent and be mentioned back by it.
+
+Guardrails:
+
+- **Channels only:** bot messages in DMs (`im`) and group DMs (`mpim`) are
+  always dropped, and peer bot mentions are never unescaped in DMs. Human users
+  in `ALLOWED_SLACK_USER_IDS` can still DM the bridge normally.
+- **Selective mention passthrough:** `escape_slack_text` still escapes
+  `<!channel>`, fake links, and any unknown `<@U...>` mentions; only
+  canonical `<@USER_ID>` mentions for the active agent's effective allowed peer
+  bots are restored in channel replies.
+- **Mention-based:** the app only subscribes to `app_mention` in channels, so
+  the peer bot must mention `<@AGENT_BRIDGE_ID>` and allow `@Agent Bridge` on
+  its own side. Each incoming bot turn gets a short bridge note telling the
+  agent which peer sent it, the current turn count (`turn/max`), and to include
+  `<@PEER_ID>` only when replying.
+- **Self-events and bot-flagged humans:** messages from this bot's own user ID
+  are always dropped, and events carrying `bot_id` or `subtype: "bot_message"`
+  always go through the bot rules even if that ID is also listed in
+  `ALLOWED_SLACK_USER_IDS`.
 
 `file_share` messages are accepted, but Slack attachments are **not downloaded or
 forwarded**: if there is accompanying text, the bridge forwards it with a short
@@ -246,6 +287,7 @@ Each agent:
 | `binary` | no | Executable name or absolute path. Defaults to the harness name. Use this for wrappers or for absolute paths under systemd/tmux with a minimal `PATH`. A wrapper must accept the same CLI arguments as that harness. |
 | `description` | no | Shown in the bot's help message. |
 | `channels` | no | List of Slack channel IDs routed to this agent for new threads. A channel can belong to only one agent. |
+| `allowed_bots` | no | Optional list of Slack bot user IDs allowed to chat with this agent (and be mentioned back by it) in channels. Intersected with `ALLOWED_BOT_USER_IDS`. Omit to inherit `ALLOWED_BOT_USER_IDS`; set `[]` to disable bots for this agent. |
 | `timeout_seconds` | no | Per-turn timeout in seconds (default `300`). On timeout the process group is killed. |
 | `env` | no | Extra environment variables for the CLI subprocess (for example API base URLs). |
 | `options` | no | Harness-specific options below. Unknown keys are rejected at startup to catch typos. |
@@ -366,6 +408,9 @@ Tables:
   that agent starts a fresh session instead of reusing an incompatible one.
 - `processed_messages(team_id, channel_id, message_ts, created_at)` — prevents
   Slack retries from running the same message twice.
+- `bot_turns(team_id, channel_id, thread_ts, turn_count, updated_at)` — tracks
+  consecutive bot-triggered turns per thread for `MAX_BOT_TURNS`; resets when a
+  human posts in that thread.
 
 Inspect state:
 
@@ -454,9 +499,9 @@ The same applies to any tmux server started from a minimal environment.
   empty. Unauthorized users are ignored silently (logged locally) with no
   reaction or reply.
 - **Slack tokens are not passed to agents.** Subprocess environments drop all
-  `SLACK_*` variables and `ALLOWED_SLACK_USER_IDS`. Keep the bot's `.env` and
-  `agents.json` outside agent workspaces anyway, because agents run as your OS
-  user and can read files your user can read.
+  `SLACK_*` variables, `ALLOWED_SLACK_USER_IDS`, and `ALLOWED_BOT_USER_IDS`.
+  Keep the bot's `.env` and `agents.json` outside agent workspaces anyway,
+  because agents run as your OS user and can read files your user can read.
 - **Least-privilege agent permissions.** The bridge does not add permissive
   flags unless you configure them. Avoid `dangerously_*` options and Hermes
   `yolo` unless the machine/workspace is isolated and you trust every allowlisted
@@ -465,7 +510,9 @@ The same applies to any tmux server started from a minimal environment.
   replies are HTML-escaped before posting, so Slack renders them literally
   instead of interpreting mentions (`<@U...>`, `<!channel>`), links
   (`<https://…|label>`), or broadcasts. Prompt-injected output cannot ping users
-  or disguise links, and code containing `<`/`>` displays correctly.
+  or disguise links, and code containing `<`/`>` displays correctly. The sole
+  exception is canonical `<@USER_ID>` mentions for peer bots explicitly
+  allowlisted for that agent in channel threads.
 - **No command injection through prompts.** Prompts are delivered as stdin or
   a single `argv` element; `shell=False` is always used.
 - **Bounded execution and clean shutdown.** Each turn has a timeout (default
