@@ -1,0 +1,48 @@
+{
+  "default_agent": "antigravity",
+  "agents": {
+    "antigravity": {
+      "harness": "agy",
+      "workspace": "~/projects/your-project",
+      "description": "Antigravity (default)",
+      "timeout_seconds": 600,
+      "options": {
+        "mode": "plan"
+      }
+    },
+    "claude": {
+      "harness": "claude",
+      "workspace": "~/projects/your-project",
+      "description": "Claude Code",
+      "channels": ["C0123456789"],
+      "options": {
+        "model": "sonnet",
+        "permission_mode": "dontAsk"
+      }
+    },
+    "codex": {
+      "harness": "codex",
+      "workspace": "~/projects/your-project",
+      "description": "OpenAI Codex",
+      "options": {
+        "sandbox": "read-only"
+      }
+    },
+    "opencode": {
+      "harness": "opencode",
+      "workspace": "~/projects/your-project",
+      "description": "OpenCode",
+      "options": {
+        "auto": false
+      }
+    },
+    "hermes": {
+      "harness": "hermes",
+      "workspace": "~/projects/your-project",
+      "description": "Hermes Agent",
+      "options": {
+        "reasoning": "medium"
+      }
+    }
+  }
+}
