@@ -15,6 +15,7 @@
       "workspace": "~/projects/your-project",
       "description": "Claude Code",
       "channels": ["C0123456789"],
+      "allowed_bots": [],
       "options": {
         "model": "sonnet",
         "permission_mode": "dontAsk"
