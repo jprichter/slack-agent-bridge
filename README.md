@@ -171,8 +171,11 @@ default agent.
 After stripping the bot's own `<@BOT_ID>` mention, the bot resolves the agent in
 this order:
 
-1. **Explicit directive** at the start of the message: `agent:<name> <prompt>`.
-   Example: `agent:codex fix the failing test`.
+1. **Explicit directive** `agent:<name>` immediately after the bot's
+   `@mention` (even when prose precedes `@Agent Bridge`) or at the start of the
+   message (for DMs):
+   Example: `agent:codex fix the failing test` or
+   `Done — @Agent Bridge agent:agy run the checks`.
    - If the thread was already bound to another agent, the thread binding is
      switched to this agent. Each agent keeps its own session row for the
      thread, so switching back to an earlier agent resumes that agent's session.

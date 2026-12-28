@@ -976,6 +976,49 @@ def parse_agent_directive(
     return requested, rest, None
 
 
+def extract_prompt_and_directive(
+    raw_text: str, bot_user_id: str, agents: Mapping[str, AgentConfig]
+) -> tuple[str | None, str, str | None]:
+    """Strip the bot mention and parse an 'agent:<name>' directive.
+
+    Accepts 'agent:<name>' either immediately after the bot's '<@BOT_ID>'
+    mention (even when prose precedes the mention) or at the start of the
+    stripped message (for DMs or 'agent:<name> <@BOT_ID> ...').
+    """
+    if bot_user_id:
+        pattern = re.compile(
+            r"<@"
+            + re.escape(bot_user_id)
+            + r"(?:\|[^>]*)?>(?:[ \t]*|\r?\n)agent:([A-Za-z0-9_-]+)(?:[ \t]+|\r?\n|$)"
+        )
+        match = pattern.search(raw_text)
+        if match:
+            requested = match.group(1).lower()
+            before = raw_text[: match.start()]
+            after = raw_text[match.end() :]
+            sep = (
+                "\n"
+                if (
+                    before
+                    and not before.endswith(("\n", "\r"))
+                    and match.group(0).endswith(("\n", "\r"))
+                )
+                else ""
+            )
+            prompt = strip_bot_mention(before + sep + after, bot_user_id)
+            if requested not in agents:
+                available = ", ".join(f"`{name}`" for name in agents)
+                return (
+                    None,
+                    prompt,
+                    f"Unknown agent `{requested}`. Available agents: {available}.",
+                )
+            return requested, prompt, None
+
+    prompt = strip_bot_mention(raw_text, bot_user_id)
+    return parse_agent_directive(prompt, agents)
+
+
 def escape_slack_text(
     text: str, *, allow_mentions: Sequence[str] | frozenset[str] | set[str] = ()
 ) -> str:
@@ -2083,9 +2126,8 @@ class BridgeService:
                 LOG.debug("Ignoring duplicate Slack message %s/%s", channel_id, message_ts)
                 return None
 
-            prompt = strip_bot_mention(str(event.get("text") or ""), self.bot_user_id)
-            requested_agent, prompt, directive_error = parse_agent_directive(
-                prompt, self.config.agents
+            requested_agent, prompt, directive_error = extract_prompt_and_directive(
+                str(event.get("text") or ""), self.bot_user_id, self.config.agents
             )
             if directive_error:
                 if is_bot_event:

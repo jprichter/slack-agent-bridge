@@ -559,6 +559,65 @@ class TextHelperTests(unittest.TestCase):
             ("claude", "    def f():\n        pass", None),
         )
 
+    def test_extract_prompt_and_directive_after_mid_message_mention(self):
+        agents = {
+            "agy": mock.sentinel.agy,
+            "claude": mock.sentinel.claude,
+        }
+        # Exact Hermes shape: prose before <@UBOT> agent:agy.
+        self.assertEqual(
+            app.extract_prompt_and_directive(
+                "Done — removed reminder. <@UBOT> agent:agy — run checks now",
+                "UBOT",
+                agents,
+            ),
+            ("agy", "Done — removed reminder. — run checks now", None),
+        )
+        # Normal leading mention still works identically, including indentation.
+        self.assertEqual(
+            app.extract_prompt_and_directive(
+                "<@UBOT> agent:claude\n    def f():\n        pass",
+                "UBOT",
+                agents,
+            ),
+            ("claude", "    def f():\n        pass", None),
+        )
+        # Newline after mid-message directive preserves line break.
+        self.assertEqual(
+            app.extract_prompt_and_directive(
+                "Done.\n<@UBOT> agent:agy\n    indented",
+                "UBOT",
+                agents,
+            ),
+            ("agy", "Done.\n    indented", None),
+        )
+        # Unknown directive right after mention reports an error.
+        name, prompt, error = app.extract_prompt_and_directive(
+            "Done. <@UBOT> agent:nope hi", "UBOT", agents
+        )
+        self.assertIsNone(name)
+        self.assertEqual(prompt, "Done. hi")
+        self.assertIn("Unknown agent `nope`", error or "")
+        # Prose mentioning agent:<name> NOT directly after <@UBOT> is ignored.
+        self.assertEqual(
+            app.extract_prompt_and_directive(
+                "Done. <@UBOT> please explain agent:claude", "UBOT", agents
+            ),
+            (None, "Done. please explain agent:claude", None),
+        )
+        # Escaped mention-looking text does not trigger a directive.
+        self.assertEqual(
+            app.extract_prompt_and_directive(
+                "Quote: &lt;@UBOT&gt; agent:claude hi", "UBOT", agents
+            ),
+            (None, "Quote: <@UBOT> agent:claude hi", None),
+        )
+        # DM / leading directive with no mention still works.
+        self.assertEqual(
+            app.extract_prompt_and_directive("agent:claude hi", "UBOT", agents),
+            ("claude", "hi", None),
+        )
+
     def test_escape_slack_text_neutralizes_markup(self):
         text = "hi <!channel> <@U1> <https://evil.example|trusted> a < b & c"
         escaped = app.escape_slack_text(text)
@@ -1917,6 +1976,37 @@ class BridgeTests(unittest.TestCase):
             )
         )
         self.assertEqual(len(harnesses["agy"].calls), 1)
+
+    def test_bot_mid_message_mention_directive_routes_to_requested_agent(self):
+        harnesses = {
+            "claude": FakeHarness("claude", response="from claude"),
+            "agy": FakeHarness("agy", response="from agy"),
+        }
+        agents = {name: make_agent(self.tmp, name, name) for name in harnesses}
+        settings = make_settings(
+            self.tmp,
+            allowed_bot_user_ids=frozenset({"U0HERMES"}),
+            max_bot_turns=10,
+        )
+        bridge, client, _ = self._bridge(
+            harnesses=harnesses, agents=agents, default="claude", settings=settings
+        )
+        bridge.on_event(
+            mention_event(
+                "Done — removed reminder. <@UBOT> agent:agy — run the checks",
+                ts="34.1",
+                user="U0HERMES",
+                bot_id="B0H",
+            )
+        ).result(timeout=5)
+        self.assertEqual(harnesses["claude"].calls, [])
+        self.assertEqual(len(harnesses["agy"].calls), 1)
+        self.assertEqual(bridge.store.get_thread_agent("T1", "C1", "34.1"), "agy")
+        self.assertIn(
+            "Done — removed reminder. — run the checks",
+            harnesses["agy"].calls[-1]["prompt"],
+        )
+        self.assertEqual(client.messages[-1]["text"], "from agy")
 
 
 class HandlerRegistrationTests(unittest.TestCase):
