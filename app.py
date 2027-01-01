@@ -90,8 +90,9 @@ _SLACK_FORMAT_NOTE = (
     'language tag for code, and plain "- " or "1. " lists. Do not use **bold**, '
     "Markdown headings, tables, images, or [label](url) links; write URLs bare. "
     'The bridge escapes "<", ">" and "&", so Slack link syntax and broadcasts '
-    "show literally. Only write a Slack <@USER_ID> mention when a bridge note "
-    "asks you to reply to a peer bot. Keep replies concise for a chat thread.]\n\n"
+    "show literally. Slack <@USER_ID> mentions are preserved only for users "
+    "and allowlisted peer bots permitted to be mentioned; write one to ping "
+    "them. Keep replies concise for a chat thread.]\n\n"
 )
 
 # Harness-specific text fragments that mean a stored CLI session no longer
@@ -299,6 +300,7 @@ class Settings:
     max_workers: int = MAX_WORKERS
     chunk_chars: int = DEFAULT_CHUNK_CHARS
     allowed_bot_user_ids: frozenset[str] = frozenset()
+    mentionable_user_ids: frozenset[str] = frozenset()
     max_bot_turns: int = DEFAULT_MAX_BOT_TURNS
 
     @classmethod
@@ -308,6 +310,7 @@ class Settings:
         app_token = (values.get("SLACK_APP_TOKEN") or "").strip()
         allowed_raw = values.get("ALLOWED_SLACK_USER_IDS") or ""
         allowed_bots_raw = values.get("ALLOWED_BOT_USER_IDS") or ""
+        mentionable_raw = values.get("MENTIONABLE_USER_IDS") or ""
 
         problems: list[str] = []
         if not bot_token:
@@ -326,6 +329,7 @@ class Settings:
             )
 
         allowed_bots = _parse_allowed_user_ids(allowed_bots_raw)
+        mentionable = _parse_allowed_user_ids(mentionable_raw)
 
         try:
             max_workers = int(values.get("MAX_WORKERS") or MAX_WORKERS)
@@ -372,6 +376,7 @@ class Settings:
             max_workers=max_workers,
             chunk_chars=chunk_chars,
             allowed_bot_user_ids=frozenset(allowed_bots),
+            mentionable_user_ids=frozenset(mentionable),
             max_bot_turns=max_bot_turns,
         )
 
@@ -1239,7 +1244,12 @@ def _child_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
         key: value
         for key, value in os.environ.items()
         if not key.startswith("SLACK_")
-        and key not in {"ALLOWED_SLACK_USER_IDS", "ALLOWED_BOT_USER_IDS"}
+        and key
+        not in {
+            "ALLOWED_SLACK_USER_IDS",
+            "ALLOWED_BOT_USER_IDS",
+            "MENTIONABLE_USER_IDS",
+        }
     }
     if extra:
         env.update({str(k): str(v) for k, v in extra.items()})
@@ -2437,11 +2447,16 @@ class BridgeService:
                 reply.session_id,
                 agent.workspace,
             )
+            # Agents may mention humans who are allowed to chat with the bot
+            # plus any extra MENTIONABLE_USER_IDS (mention-only users).  Peer
+            # bot IDs stay channel-only mention targets even if one is also
+            # listed in the human allowlists.
             allow_mentions = (
-                self._effective_allowed_bots(task.agent_name)
-                if incoming.is_channel
-                else frozenset()
-            )
+                self.settings.allowed_user_ids
+                | self.settings.mentionable_user_ids
+            ) - self.settings.allowed_bot_user_ids
+            if incoming.is_channel:
+                allow_mentions |= self._effective_allowed_bots(task.agent_name)
             output = escape_slack_text(
                 reply.text or "", allow_mentions=allow_mentions
             ).strip()
