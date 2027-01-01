@@ -83,6 +83,16 @@ _ATTACHMENT_NOTE = (
     "not downloaded or forwarded. Ask the user to paste the relevant content or "
     "place the files in the workspace if needed.]"
 )
+_SLACK_FORMAT_NOTE = (
+    "[Bridge note: your reply is posted to Slack as mrkdwn, not CommonMark. Use "
+    "*single asterisks* for bold, _underscores_ for italic, ~tildes~ for "
+    "strikethrough, `backticks` for inline code, fenced code blocks with a "
+    'language tag for code, and plain "- " or "1. " lists. Do not use **bold**, '
+    "Markdown headings, tables, images, or [label](url) links; write URLs bare. "
+    'The bridge escapes "<", ">" and "&", so Slack link syntax and broadcasts '
+    "show literally. Only write a Slack <@USER_ID> mention when a bridge note "
+    "asks you to reply to a peer bot. Keep replies concise for a chat thread.]\n\n"
+)
 
 # Harness-specific text fragments that mean a stored CLI session no longer
 # exists. Keep these narrow so an unrelated MCP/tool "session not found" error
@@ -2246,6 +2256,8 @@ class BridgeService:
                 )
             else:
                 self.store.reset_bot_turns(team_id, channel_id, thread_ts)
+
+            prompt = _SLACK_FORMAT_NOTE + prompt
 
             incoming = IncomingMessage(
                 team_id=team_id,

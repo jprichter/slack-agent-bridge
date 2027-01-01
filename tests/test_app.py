@@ -1256,15 +1256,23 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(client.messages, [])
         self.assertEqual(client.reactions_added, [])
 
+    def _strip_format_note(self, prompt: str) -> str:
+        self.assertTrue(prompt.startswith(app._SLACK_FORMAT_NOTE))
+        self.assertEqual(prompt.count(app._SLACK_FORMAT_NOTE), 1)
+        return prompt[len(app._SLACK_FORMAT_NOTE) :]
+
     def test_mention_creates_thread_session_and_followup_reuses_it(self):
         bridge, client, harnesses = self._bridge()
         first = bridge.on_event(mention_event("<@UBOT> hello there", ts="100.100"))
         self.assertIsNotNone(first)
         first.result(timeout=5)
 
+        self.assertEqual(len(harnesses["agy"].calls), 1)
+        self.assertEqual(harnesses["agy"].calls[0]["agent"], "agy")
+        self.assertIsNone(harnesses["agy"].calls[0]["session_id"])
         self.assertEqual(
-            harnesses["agy"].calls,
-            [{"agent": "agy", "prompt": "hello there", "session_id": None}],
+            self._strip_format_note(harnesses["agy"].calls[0]["prompt"]),
+            "hello there",
         )
         self.assertEqual(
             client.reactions_added,
@@ -1289,7 +1297,12 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(len(client.messages), 1)
         self.assertEqual(client.messages[0]["channel"], "C1")
         self.assertEqual(client.messages[0]["thread_ts"], "100.100")
-        self.assertEqual(client.messages[0]["text"], "echo from agy: hello there")
+        self.assertEqual(
+            client.messages[0]["text"],
+            app.escape_slack_text(
+                f"echo from agy: {app._SLACK_FORMAT_NOTE}hello there"
+            ),
+        )
         self.assertEqual(bridge.store.get_thread_agent("T1", "C1", "100.100"), "agy")
         self.assertEqual(
             bridge.store.get_session("T1", "C1", "100.100", "agy"), "agy-session-1"
@@ -1300,9 +1313,11 @@ class BridgeTests(unittest.TestCase):
             mention_event("<@UBOT> second question", ts="100.200", thread_ts="100.100")
         )
         second.result(timeout=5)
+        self.assertEqual(harnesses["agy"].calls[-1]["agent"], "agy")
+        self.assertEqual(harnesses["agy"].calls[-1]["session_id"], "agy-session-1")
         self.assertEqual(
-            harnesses["agy"].calls[-1],
-            {"agent": "agy", "prompt": "second question", "session_id": "agy-session-1"},
+            self._strip_format_note(harnesses["agy"].calls[-1]["prompt"]),
+            "second question",
         )
         self.assertEqual(client.messages[-1]["thread_ts"], "100.100")
         # Ack reactions are attached to the triggering message ts.
@@ -1317,7 +1332,10 @@ class BridgeTests(unittest.TestCase):
         bridge, client, harnesses = self._bridge()
         future = bridge.on_event(dm_event("hello in dm", ts="200.1"), is_dm=True, body={"team_id": "T1"})
         future.result(timeout=5)
-        self.assertEqual(harnesses["agy"].calls[0]["prompt"], "hello in dm")
+        self.assertEqual(
+            self._strip_format_note(harnesses["agy"].calls[0]["prompt"]),
+            "hello in dm",
+        )
         self.assertEqual(client.messages[-1]["thread_ts"], "200.1")
         self.assertEqual(client.messages[-1]["channel"], "D1")
         self.assertEqual(bridge.store.get_thread_agent("T1", "D1", "200.1"), "agy")
@@ -1344,34 +1362,53 @@ class BridgeTests(unittest.TestCase):
 
         # Channel-configured route wins for a new thread.
         bridge.on_event(mention_event("<@UBOT> in routed channel", ts="1.1", channel="C_CLAUDE")).result(timeout=5)
-        self.assertEqual(harnesses["claude"].calls[0]["prompt"], "in routed channel")
+        self.assertEqual(
+            self._strip_format_note(harnesses["claude"].calls[0]["prompt"]),
+            "in routed channel",
+        )
         self.assertEqual(bridge.store.get_thread_agent("T1", "C_CLAUDE", "1.1"), "claude")
         # Follow-up in that thread stays on claude.
         bridge.on_event(
             mention_event("<@UBOT> follow", ts="1.2", thread_ts="1.1", channel="C_CLAUDE")
         ).result(timeout=5)
         self.assertEqual(harnesses["claude"].calls[-1]["session_id"], "claude-session-1")
+        self.assertEqual(
+            self._strip_format_note(harnesses["claude"].calls[-1]["prompt"]),
+            "follow",
+        )
 
         # Unconfigured channel uses the default agent.
         bridge.on_event(mention_event("<@UBOT> default here", ts="2.1", channel="C_OTHER")).result(timeout=5)
-        self.assertEqual(harnesses["agy"].calls[-1]["prompt"], "default here")
+        self.assertEqual(
+            self._strip_format_note(harnesses["agy"].calls[-1]["prompt"]),
+            "default here",
+        )
 
         # Explicit directive overrides channel routing and switches the thread.
         bridge.on_event(
             mention_event("<@UBOT> agent:codex switch to codex", ts="3.1", channel="C_CLAUDE")
         ).result(timeout=5)
-        self.assertEqual(harnesses["codex"].calls[-1]["prompt"], "switch to codex")
+        self.assertEqual(
+            self._strip_format_note(harnesses["codex"].calls[-1]["prompt"]),
+            "switch to codex",
+        )
         self.assertEqual(bridge.store.get_thread_agent("T1", "C_CLAUDE", "3.1"), "codex")
         # Follow-up with no directive now uses codex and codex's own session.
         bridge.on_event(
             mention_event("<@UBOT> still codex?", ts="3.2", thread_ts="3.1", channel="C_CLAUDE")
         ).result(timeout=5)
         self.assertEqual(harnesses["codex"].calls[-1]["session_id"], "codex-session-1")
-        self.assertEqual(harnesses["codex"].calls[-1]["prompt"], "still codex?")
+        self.assertEqual(
+            self._strip_format_note(harnesses["codex"].calls[-1]["prompt"]),
+            "still codex?",
+        )
 
         # DM directive works the same way; each agent gets its own session row.
         bridge.on_event(dm_event("agent:claude hi from dm", ts="4.1"), is_dm=True).result(timeout=5)
-        self.assertEqual(harnesses["claude"].calls[-1]["prompt"], "hi from dm")
+        self.assertEqual(
+            self._strip_format_note(harnesses["claude"].calls[-1]["prompt"]),
+            "hi from dm",
+        )
         self.assertEqual(bridge.store.get_thread_agent("T1", "D1", "4.1"), "claude")
 
     def test_unknown_agent_and_empty_prompt_do_not_run_an_agent(self):
@@ -1413,7 +1450,10 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(len(client.messages), 2)
         self.assertIn("Thinking", client.messages[0]["text"])
         self.assertEqual(client.messages[0]["thread_ts"], "7.1")
-        self.assertEqual(client.messages[1]["text"], "echo from agy: hello")
+        self.assertEqual(
+            client.messages[1]["text"],
+            app.escape_slack_text(f"echo from agy: {app._SLACK_FORMAT_NOTE}hello"),
+        )
         self.assertEqual(client.messages[1]["thread_ts"], "7.1")
         self.assertEqual(client.deleted, [{"channel": "C1", "ts": "999.1"}])
         self.assertEqual(client.reactions_added, [])
@@ -1461,7 +1501,10 @@ class BridgeTests(unittest.TestCase):
                 order.append(prompt)
                 with guard:
                     active -= 1
-                return app.AgentReply(text=f"done {prompt}", session_id=session_id or "s1")
+                user_prompt = prompt.removeprefix(app._SLACK_FORMAT_NOTE)
+                return app.AgentReply(
+                    text=f"done {user_prompt}", session_id=session_id or "s1"
+                )
 
         harnesses = {"agy": SlowHarness("agy")}
         agents = {"agy": make_agent(self.tmp, "agy", "agy")}
@@ -1471,7 +1514,7 @@ class BridgeTests(unittest.TestCase):
         f1.result(timeout=5)
         f2.result(timeout=5)
         self.assertEqual(max_active, 1)
-        self.assertEqual(order, ["one", "two"])
+        self.assertEqual([self._strip_format_note(p) for p in order], ["one", "two"])
         self.assertEqual(
             [m["text"] for m in client.messages], ["done one", "done two"]
         )
@@ -1487,7 +1530,10 @@ class BridgeTests(unittest.TestCase):
             def run(self, agent, prompt, session_id):
                 started.set()
                 release.wait(timeout=5)
-                return app.AgentReply(text=f"done {prompt}", session_id=session_id or "s1")
+                user_prompt = prompt.removeprefix(app._SLACK_FORMAT_NOTE)
+                return app.AgentReply(
+                    text=f"done {user_prompt}", session_id=session_id or "s1"
+                )
 
         harnesses = {"agy": BlockingHarness("agy")}
         agents = {"agy": make_agent(self.tmp, "agy", "agy")}
@@ -1523,10 +1569,13 @@ class BridgeTests(unittest.TestCase):
 
         class SelectiveHarness(FakeHarness):
             def run(self, agent, prompt, session_id):
-                if prompt == "slow-1":
+                user_prompt = prompt.removeprefix(app._SLACK_FORMAT_NOTE)
+                if user_prompt == "slow-1":
                     first_started.set()
                     release_first.wait(timeout=5)
-                return app.AgentReply(text=f"done {prompt}", session_id=session_id or "s1")
+                return app.AgentReply(
+                    text=f"done {user_prompt}", session_id=session_id or "s1"
+                )
 
         harnesses = {"agy": SelectiveHarness("agy")}
         agents = {"agy": make_agent(self.tmp, "agy", "agy")}
@@ -1635,8 +1684,9 @@ class BridgeTests(unittest.TestCase):
         )
         future.result(timeout=5)
         prompt = harnesses["agy"].calls[-1]["prompt"]
-        self.assertTrue(prompt.startswith("please review this screenshot"))
-        self.assertIn("not downloaded or forwarded", prompt)
+        body = self._strip_format_note(prompt)
+        self.assertTrue(body.startswith("please review this screenshot"))
+        self.assertIn("not downloaded or forwarded", body)
         self.assertEqual(client.messages[-1]["thread_ts"], "15.2")
 
     def test_thread_broadcast_subtype_is_processed(self):
@@ -1651,7 +1701,10 @@ class BridgeTests(unittest.TestCase):
             )
         )
         future.result(timeout=5)
-        self.assertEqual(harnesses["agy"].calls[-1]["prompt"], "also to channel")
+        self.assertEqual(
+            self._strip_format_note(harnesses["agy"].calls[-1]["prompt"]),
+            "also to channel",
+        )
 
     def test_enqueue_race_uses_interrupt_notice(self):
         bridge, client, harnesses = self._bridge()
@@ -1692,10 +1745,13 @@ class BridgeTests(unittest.TestCase):
 
         class BlockingHarness(FakeHarness):
             def run(self, agent, prompt, session_id):
-                if prompt == "first":
+                user_prompt = prompt.removeprefix(app._SLACK_FORMAT_NOTE)
+                if user_prompt == "first":
                     started.set()
                     release.wait(timeout=5)
-                return app.AgentReply(text=f"done {prompt}", session_id=session_id or "s1")
+                return app.AgentReply(
+                    text=f"done {user_prompt}", session_id=session_id or "s1"
+                )
 
         harnesses = {"agy": BlockingHarness("agy")}
         agents = {"agy": make_agent(self.tmp, "agy", "agy")}
@@ -1761,9 +1817,11 @@ class BridgeTests(unittest.TestCase):
             mention_event("<@UBOT> hello from hermes", ts="30.1", user="U0HERMES", bot_id="B0HERMES")
         ).result(timeout=5)
         prompt = harnesses["agy"].calls[-1]["prompt"]
-        self.assertIn("peer bot <@U0HERMES>", prompt)
-        self.assertIn("bot turn 1/10", prompt)
-        self.assertTrue(prompt.endswith("hello from hermes"))
+        body = self._strip_format_note(prompt)
+        self.assertIn("peer bot <@U0HERMES>", body)
+        self.assertIn("bot turn 1/10", body)
+        self.assertTrue(body.endswith("hello from hermes"))
+        self.assertNotIn("\n\n\n", prompt)
         self.assertEqual(
             client.messages[-1]["text"],
             "Hey <@U0HERMES>, also &lt;@U0OTHER&gt; &lt;!channel&gt;",
@@ -2007,6 +2065,125 @@ class BridgeTests(unittest.TestCase):
             harnesses["agy"].calls[-1]["prompt"],
         )
         self.assertEqual(client.messages[-1]["text"], "from agy")
+
+    def test_slack_format_note_content_and_peer_mention_exception(self):
+        note = app._SLACK_FORMAT_NOTE
+        self.assertTrue(note.endswith("\n\n"))
+        self.assertNotIn("\n\n\n", note)
+        for fragment in (
+            "mrkdwn",
+            "*single asterisks*",
+            "_underscores_",
+            "~tildes~",
+            "`backticks`",
+            "fenced code blocks",
+            "**bold**",
+            "headings",
+            "tables",
+            "images",
+            "[label](url)",
+            "bare",
+            '"<", ">" and "&"',
+            "<@USER_ID>",
+            "peer bot",
+            "concise",
+        ):
+            self.assertIn(fragment, note)
+        self.assertNotIn("blockquote", note.lower())
+
+    def test_slack_format_note_preserves_indentation_and_combines_with_notes(self):
+        harnesses = {"agy": FakeHarness("agy", response="ok")}
+        agents = {"agy": make_agent(self.tmp, "agy", "agy")}
+        settings = make_settings(
+            self.tmp,
+            allowed_bot_user_ids=frozenset({"U0HERMES"}),
+            max_bot_turns=10,
+        )
+        bridge, client, _ = self._bridge(
+            harnesses=harnesses, agents=agents, settings=settings
+        )
+
+        # Indentation in a DM prompt is preserved verbatim after the note.
+        indented = "    def f():\n        return 1\n    # end"
+        bridge.on_event(dm_event(indented, ts="40.1"), is_dm=True).result(timeout=5)
+        self.assertEqual(
+            self._strip_format_note(harnesses["agy"].calls[-1]["prompt"]),
+            indented,
+        )
+
+        # Bot turn + attachment yields format note, bot-turn note, user text, attachment note.
+        bridge.on_event(
+            mention_event(
+                "<@UBOT> check this file",
+                ts="40.2",
+                user="U0HERMES",
+                bot_id="B0HERMES",
+                subtype="file_share",
+                files=[{"id": "F1"}],
+            )
+        ).result(timeout=5)
+        prompt = harnesses["agy"].calls[-1]["prompt"]
+        self.assertNotIn("\n\n\n", prompt)
+        self.assertEqual(prompt.count(app._SLACK_FORMAT_NOTE), 1)
+        self.assertEqual(prompt.count(app._ATTACHMENT_NOTE), 1)
+        body = self._strip_format_note(prompt)
+        self.assertTrue(
+            body.startswith("[Bridge note: this message is from peer bot <@U0HERMES>")
+        )
+        self.assertIn("bot turn 1/10", body)
+        self.assertIn("check this file", body)
+        self.assertTrue(body.endswith(app._ATTACHMENT_NOTE))
+        bot_note_idx = prompt.index("peer bot <@U0HERMES>")
+        user_idx = prompt.index("check this file")
+        attach_idx = prompt.index(app._ATTACHMENT_NOTE)
+        self.assertLess(0, bot_note_idx)
+        self.assertLess(bot_note_idx, user_idx)
+        self.assertLess(user_idx, attach_idx)
+
+    def test_format_note_absent_from_help_error_and_bot_limit_notices(self):
+        harnesses = {"agy": FakeHarness("agy", response="ok")}
+        agents = {"agy": make_agent(self.tmp, "agy", "agy")}
+        settings = make_settings(
+            self.tmp,
+            allowed_bot_user_ids=frozenset({"U0HERMES"}),
+            max_bot_turns=1,
+        )
+        bridge, client, _ = self._bridge(
+            harnesses=harnesses, agents=agents, settings=settings
+        )
+
+        self.assertIsNone(bridge.on_event(mention_event("<@UBOT>", ts="41.1")))
+        self.assertIsNone(
+            bridge.on_event(mention_event("<@UBOT> agent:missing hi", ts="41.2"))
+        )
+        self.assertIsNone(
+            bridge.on_event(
+                dm_event("", ts="41.3", subtype="file_share", files=[{"id": "F1"}]),
+                is_dm=True,
+            )
+        )
+        self.assertEqual(harnesses["agy"].calls, [])
+
+        # First bot turn runs with the note; second hits the limit without running.
+        bridge.on_event(
+            mention_event("<@UBOT> first", ts="41.4", user="U0HERMES", bot_id="B0H")
+        ).result(timeout=5)
+        self.assertIsNone(
+            bridge.on_event(
+                mention_event(
+                    "<@UBOT> second",
+                    ts="41.5",
+                    thread_ts="41.4",
+                    user="U0HERMES",
+                    bot_id="B0H",
+                )
+            )
+        )
+        self.assertEqual(len(harnesses["agy"].calls), 1)
+        self.assertIn("turn limit reached", client.messages[-1]["text"])
+        for msg in client.messages:
+            self.assertNotIn("mrkdwn", msg["text"])
+            self.assertNotIn(app._SLACK_FORMAT_NOTE, msg["text"])
 
 
 class HandlerRegistrationTests(unittest.TestCase):
