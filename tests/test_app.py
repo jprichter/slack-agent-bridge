@@ -200,6 +200,7 @@ class SettingsTests(unittest.TestCase):
         )
         self.assertEqual(settings.allowed_user_ids, frozenset({"U1", "U2", "U3", "U4"}))
         self.assertEqual(settings.allowed_bot_user_ids, frozenset())
+        self.assertEqual(settings.mentionable_user_ids, frozenset())
         self.assertEqual(settings.max_bot_turns, 10)
         self.assertEqual(settings.chunk_chars, 3000)
 
@@ -209,11 +210,15 @@ class SettingsTests(unittest.TestCase):
                 "SLACK_APP_TOKEN": "xapp-xyz",
                 "ALLOWED_SLACK_USER_IDS": "U1",
                 "ALLOWED_BOT_USER_IDS": "U0BOT1, <@U0BOT2|hermes>",
+                "MENTIONABLE_USER_IDS": "U0EXTRA, <@U0EXTRA2>",
                 "MAX_BOT_TURNS": "5",
             }
         )
         self.assertEqual(
             bot_settings.allowed_bot_user_ids, frozenset({"U0BOT1", "U0BOT2"})
+        )
+        self.assertEqual(
+            bot_settings.mentionable_user_ids, frozenset({"U0EXTRA", "U0EXTRA2"})
         )
         self.assertEqual(bot_settings.max_bot_turns, 5)
 
@@ -739,6 +744,7 @@ class CliHelperTests(unittest.TestCase):
                 "SLACK_APP_TOKEN": "xapp-secret",
                 "ALLOWED_SLACK_USER_IDS": "U1",
                 "ALLOWED_BOT_USER_IDS": "U_BOT1",
+                "MENTIONABLE_USER_IDS": "U2",
                 "KEEP_ME": "yes",
             },
         ):
@@ -747,6 +753,7 @@ class CliHelperTests(unittest.TestCase):
         self.assertNotIn("SLACK_APP_TOKEN", env)
         self.assertNotIn("ALLOWED_SLACK_USER_IDS", env)
         self.assertNotIn("ALLOWED_BOT_USER_IDS", env)
+        self.assertNotIn("MENTIONABLE_USER_IDS", env)
         self.assertEqual(env["KEEP_ME"], "yes")
         self.assertEqual(env["EXTRA_VAR"], "1")
 
@@ -1894,6 +1901,52 @@ class BridgeTests(unittest.TestCase):
         # Human DM is still allowed, and peer bot mentions stay escaped in DMs.
         bridge.on_event(dm_event("hello", ts="31.5"), is_dm=True).result(timeout=5)
         self.assertEqual(client.messages[-1]["text"], "ping &lt;@U0HERMES&gt;")
+
+    def test_human_and_mentionable_mentions_restored_in_channels_and_dms(self):
+        harnesses = {
+            "agy": FakeHarness(
+                "agy",
+                response="hi <@UALLOWED>, <@UEXTRA>, <@URANDO>, bot <@U0HERMES>",
+            )
+        }
+        agents = {"agy": make_agent(self.tmp, "agy", "agy")}
+        settings = make_settings(
+            self.tmp,
+            allowed_user_ids=frozenset({"UALLOWED"}),
+            allowed_bot_user_ids=frozenset({"U0HERMES"}),
+            mentionable_user_ids=frozenset({"UEXTRA"}),
+            max_bot_turns=10,
+        )
+        bridge, client, _ = self._bridge(
+            harnesses=harnesses, agents=agents, settings=settings
+        )
+
+        # Channel reply: allowed human, mentionable-only human, and allowlisted
+        # peer bot mentions are restored; unknown users stay escaped.
+        bridge.on_event(
+            mention_event("<@UBOT> hi", ts="32.1", user="UALLOWED")
+        ).result(timeout=5)
+        self.assertEqual(
+            client.messages[-1]["text"],
+            "hi <@UALLOWED>, <@UEXTRA>, &lt;@URANDO&gt;, bot <@U0HERMES>",
+        )
+
+        # DM reply: human mentions restored, peer bot mention still escaped.
+        bridge.on_event(
+            dm_event("hi", ts="32.2", user="UALLOWED"), is_dm=True
+        ).result(timeout=5)
+        self.assertEqual(
+            client.messages[-1]["text"],
+            "hi <@UALLOWED>, <@UEXTRA>, &lt;@URANDO&gt;, bot &lt;@U0HERMES&gt;",
+        )
+
+        # Mention-only users still cannot chat with the bot.
+        self.assertIsNone(
+            bridge.on_event(
+                mention_event("<@UBOT> intrude", ts="32.3", user="UEXTRA")
+            )
+        )
+        self.assertEqual(len(harnesses["agy"].calls), 2)
 
     def test_bot_turn_limit_pauses_once_and_resets_on_human_message(self):
         harnesses = {"agy": FakeHarness("agy", response="reply <@U0HERMES>")}

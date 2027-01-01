@@ -104,7 +104,10 @@ The bot ignores everyone who is not on the allowlist.
 1. In Slack, click your avatar → **Profile**.
 2. Click **More (...)** → **Copy member ID** (it starts with `U` or `W`).
 3. Put the ID(s) in `ALLOWED_SLACK_USER_IDS`, comma-separated. You can paste
-   `<@U...>` mentions too; the bot normalizes them.
+   `<@U...>` mentions too; the bot normalizes them. These users can also be
+   `@mentioned` by agents in replies (so an agent can ping someone who can
+   ping it). To let agents mention additional users who may **not** chat with
+   the bot, list their IDs in the optional `MENTIONABLE_USER_IDS`.
 
 ### 4. Invite the bot where you want to use it
 
@@ -239,9 +242,11 @@ Guardrails:
   always dropped, and peer bot mentions are never unescaped in DMs. Human users
   in `ALLOWED_SLACK_USER_IDS` can still DM the bridge normally.
 - **Selective mention passthrough:** `escape_slack_text` still escapes
-  `<!channel>`, fake links, and any unknown `<@U...>` mentions; only
-  canonical `<@USER_ID>` mentions for the active agent's effective allowed peer
-  bots are restored in channel replies.
+  `<!channel>`, fake links, and any unknown `<@U...>` mentions. Canonical
+  `<@USER_ID>` mentions are restored for users in `ALLOWED_SLACK_USER_IDS`
+  (in channels and DMs), users in the optional `MENTIONABLE_USER_IDS`
+  (channels and DMs; mention-only, they cannot chat with the bot), and the
+  active agent's effective allowed peer bots in channel replies only.
 - **Mention-based:** the app only subscribes to `app_mention` in channels, so
   the peer bot must mention `<@AGENT_BRIDGE_ID>` and allow `@Agent Bridge` on
   its own side. Each incoming bot turn gets a short bridge note telling the
@@ -371,8 +376,9 @@ Implementation notes:
 - Prompts are passed on stdin for every harness except `agy`, which has no
   stdin-prompt mode; `agy` gets the prompt attached as `--print=<prompt>` so a
   prompt starting with `-` is not mistaken for a flag.
-- Child processes do not inherit `SLACK_*` variables or
-  `ALLOWED_SLACK_USER_IDS`.
+- Child processes do not inherit `SLACK_*` variables,
+  `ALLOWED_SLACK_USER_IDS`, `ALLOWED_BOT_USER_IDS`, or
+  `MENTIONABLE_USER_IDS`.
 - `codex` JSONL can contain non-fatal `item.completed` error items with
   `severity: "warning"` (for example config warnings); those are ignored. The
   final answer is the last `agent_message` with `phase: "final_answer"` (or the
@@ -509,7 +515,8 @@ The same applies to any tmux server started from a minimal environment.
   empty. Unauthorized users are ignored silently (logged locally) with no
   reaction or reply.
 - **Slack tokens are not passed to agents.** Subprocess environments drop all
-  `SLACK_*` variables, `ALLOWED_SLACK_USER_IDS`, and `ALLOWED_BOT_USER_IDS`.
+  `SLACK_*` variables, `ALLOWED_SLACK_USER_IDS`, `ALLOWED_BOT_USER_IDS`, and
+  `MENTIONABLE_USER_IDS`.
   Keep the bot's `.env` and `agents.json` outside agent workspaces anyway,
   because agents run as your OS user and can read files your user can read.
 - **Least-privilege agent permissions.** The bridge does not add permissive
@@ -520,11 +527,12 @@ The same applies to any tmux server started from a minimal environment.
   replies are HTML-escaped before posting, so Slack renders them literally
   instead of interpreting mentions (`<@U...>`, `<!channel>`), links
   (`<https://…|label>`), or broadcasts. Prompt-injected output cannot ping users
-  or disguise links, and code containing `<`/`>` displays correctly. The sole
-  exception is canonical `<@USER_ID>` mentions for peer bots explicitly
-  allowlisted for that agent in channel threads. Every agent prompt includes a
-  bridge note stating that links and mentions render literally under this rule
-  unless a bot-turn note asks for a peer-bot reply.
+  or disguise links, and code containing `<`/`>` displays correctly. The
+  exceptions are canonical `<@USER_ID>` mentions for users in
+  `ALLOWED_SLACK_USER_IDS` or `MENTIONABLE_USER_IDS`, and for peer bots
+  explicitly allowlisted for that agent in channel threads. Every agent prompt
+  includes a bridge note stating that links render literally and that only
+  permitted `<@USER_ID>` mentions are preserved.
 - **No command injection through prompts.** Prompts are delivered as stdin or
   a single `argv` element; `shell=False` is always used.
 - **Bounded execution and clean shutdown.** Each turn has a timeout (default
