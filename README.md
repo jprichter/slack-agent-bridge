@@ -201,9 +201,16 @@ character consumed, Slack's HTML entities unescaped, and Slack auto-link
 wrappers unwrapped: `<https://x>` becomes `https://x`, `<url|label>` becomes
 `label (url)` when the label differs from the URL, and just the label when it is
 the same URL/domain (for example `<http://name|name>` becomes `name`).
-Indentation inside the prompt (pasted Python, YAML, diffs) is preserved. Messages from
-non-allowlisted bots, edits/deletions and other non-prompt subtypes, duplicates,
-and unauthorized users are ignored. A prompt that literally starts with
+Indentation inside the prompt (pasted Python, YAML, diffs) is preserved. The
+bridge prepends a short fixed Slack-formatting note to every agent prompt
+telling the agent that replies are posted as Slack `mrkdwn` (not CommonMark),
+listing the supported subset (`*bold*`, `_italic_`, `~strikethrough~`,
+`` `inline code` ``, fenced code blocks with a language tag, and plain lists),
+asking for bare URLs instead of `[label](url)` links, Markdown headings, tables,
+or images, and noting that `<`, `>`, and `&` are escaped in replies (so only
+allowlisted peer-bot `<@USER_ID>` mentions are emitted when a bot-turn note
+requests them). Messages from non-allowlisted bots, edits/deletions and other
+non-prompt subtypes, duplicates, and unauthorized users are ignored. A prompt that literally starts with
 `agent:<word>` is always interpreted as a directive; reword it if you do not mean
 to select an agent.
 
@@ -515,7 +522,9 @@ The same applies to any tmux server started from a minimal environment.
   (`<https://…|label>`), or broadcasts. Prompt-injected output cannot ping users
   or disguise links, and code containing `<`/`>` displays correctly. The sole
   exception is canonical `<@USER_ID>` mentions for peer bots explicitly
-  allowlisted for that agent in channel threads.
+  allowlisted for that agent in channel threads. Every agent prompt includes a
+  bridge note stating that links and mentions render literally under this rule
+  unless a bot-turn note asks for a peer-bot reply.
 - **No command injection through prompts.** Prompts are delivered as stdin or
   a single `argv` element; `shell=False` is always used.
 - **Bounded execution and clean shutdown.** Each turn has a timeout (default
@@ -556,7 +565,7 @@ The same applies to any tmux server started from a minimal environment.
 | `missing_scope` in logs | Update scopes in the app dashboard and reinstall the app to the workspace. |
 | Agent fails with `CLI not found` or auth errors when run as a service | Use absolute `binary` paths and set `PATH` in the unit; confirm the CLI is logged in as the same OS user that runs the service (`claude`, `codex`, `agy`, `hermes` auth is per-user). |
 | Agent can read but not edit/run commands | Configure the harness's permission option (`mode`, `permission_mode`, `sandbox`, `auto`) as described above. |
-| Replies show literal `**`/Markdown | Agent Markdown is posted as Slack text; code fences render normally, but Slack's `mrkdwn` is not full CommonMark. |
+| Replies show literal `**`/Markdown | Agents receive a Slack-formatting bridge note on every turn, but the bridge has no server-side Markdown converter. If an agent still emits CommonMark (`**bold**`, headings, tables, `[label](url)`), Slack displays it literally; switch harnesses with `agent:<other>` if one ignores the note. |
 | Need a fresh session in an existing thread | Switch agent with `agent:<other>` or delete that thread's rows from `sessions`/`threads` (see State database). |
 
 Logs go to stderr with timestamps. Set `LOG_LEVEL=DEBUG` for more detail,
@@ -572,8 +581,9 @@ python -m unittest discover -s tests -v
 The suite covers config validation, SQLite thread/session/dedupe behavior,
 mention stripping with indentation preservation, routing directives, multi-agent
 routing and thread switching, reaction/placeholder acknowledgement, error
-handling and dead-session reset, attachment/file-share handling, output escaping
-and chunking with code fences, every harness adapter's argv and output parser,
+handling and dead-session reset, attachment/file-share handling,
+Slack-formatting note injection across prompt paths, output escaping and
+chunking with code fences, every harness adapter's argv and output parser,
 manifest requirements (including the App Home Messages tab), per-thread FIFO
 serialization, worker isolation, immediate acks when workers are busy, partial
 stdout/session salvage, shutdown race/interruption notices, Slack link
